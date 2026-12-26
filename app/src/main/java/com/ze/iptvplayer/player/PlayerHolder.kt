@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -60,10 +61,12 @@ object PlayerHolder {
      *  screen attached) never count towards this. */
     private const val FREEZE_CHECK_INTERVAL_MS = 1_500L
     private const val FREEZE_CHECKS_BEFORE_RECOVERY = 3
-    // Right after a preview -> fullscreen handoff the decoder is most likely to wedge, so watch
-    // it more closely (~2 s to detect instead of ~4.5 s) until frames are seen flowing.
-    private const val FAST_CHECK_INTERVAL_MS = 500L
-    private const val FAST_CHECKS_BEFORE_RECOVERY = 4
+    // Moving the picture to another screen's surface makes the decoder restart, and on a live
+    // stream it then has to wait for the next keyframe before it can draw anything — a few
+    // seconds on some channels. That is normal, NOT a freeze, and restarting the stream during
+    // it is exactly what made the handoff feel like a re-open. So right after a handoff the
+    // detector is deliberately more patient (~7.5 s) and only steps in for a real wedge.
+    private const val HANDOFF_CHECKS_BEFORE_RECOVERY = 5
 
     private var player: ExoPlayer? = null
     private var appContext: Context? = null
@@ -106,6 +109,12 @@ object PlayerHolder {
     private val analyticsListener = object : AnalyticsListener {
         override fun onVideoEnabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
             videoCounters = decoderCounters
+        }
+
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            if (handoffMode) {
+                Log.i(TAG, "Handoff: picture back ${SystemClock.elapsedRealtime() - handoffStartMs} ms after switching screen")
+            }
         }
 
         override fun onVideoDisabled(eventTime: AnalyticsListener.EventTime, decoderCounters: DecoderCounters) {
@@ -168,9 +177,10 @@ object PlayerHolder {
 
     /** Forgets what the detector has seen so far, so the next check starts a fresh comparison.
      *  Used whenever the picture's destination changes (new stream, new screen's surface). */
-    private var fastMode = false
-    private val checkIntervalMs get() = if (fastMode) FAST_CHECK_INTERVAL_MS else FREEZE_CHECK_INTERVAL_MS
-    private val checksBeforeRecovery get() = if (fastMode) FAST_CHECKS_BEFORE_RECOVERY else FREEZE_CHECKS_BEFORE_RECOVERY
+    private var handoffMode = false
+    private var handoffStartMs = 0L
+    private val checkIntervalMs get() = FREEZE_CHECK_INTERVAL_MS
+    private val checksBeforeRecovery get() = if (handoffMode) HANDOFF_CHECKS_BEFORE_RECOVERY else FREEZE_CHECKS_BEFORE_RECOVERY
 
     private fun resetFreezeBaseline() {
         lastRenderedCount = -1
@@ -178,7 +188,7 @@ object PlayerHolder {
     }
 
     private fun armFreezeDetector() {
-        fastMode = false
+        handoffMode = false
         resetFreezeBaseline()
         mainHandler.removeCallbacks(freezeCheckRunnable)
         mainHandler.postDelayed(freezeCheckRunnable, checkIntervalMs)
@@ -211,7 +221,7 @@ object PlayerHolder {
                 lastRenderedCount = rendered
                 stalledChecks = 0
                 recoveryAttempts = 0
-                fastMode = false
+                handoffMode = false
             }
             else -> {
                 stalledChecks++
@@ -290,7 +300,8 @@ object PlayerHolder {
             resetFreezeBaseline()
             // A handoff of a live stream is the risky moment: watch closely until frames flow.
             if (currentChannel != null && player != null) {
-                fastMode = true
+                handoffMode = true
+                handoffStartMs = SystemClock.elapsedRealtime()
                 mainHandler.removeCallbacks(freezeCheckRunnable)
                 mainHandler.postDelayed(freezeCheckRunnable, checkIntervalMs)
             }
